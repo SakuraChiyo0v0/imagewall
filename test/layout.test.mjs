@@ -1,6 +1,7 @@
 // node --test test/layout.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { api, thumbUrl, previewUrl, rawUrl } from '../app/static/js/api.js';
 import { collageBlock, BS } from '../app/static/js/layout/collage.js';
 import { justifiedSegment } from '../app/static/js/layout/justified.js';
 import { LAYOUTS, buildModel } from '../app/static/js/layout/index.js';
@@ -207,4 +208,20 @@ test('前端不引用已删除的代码', async () => {
     for (const name of gone) if (text.includes(name)) bad.push(join(f.split(join('js', ''))[1] || f, name));
   }
   assert.deepEqual(bad, [], '还有指向已删代码的引用：' + bad.join(', '));
+});
+
+
+test('同秒覆盖时三种图片地址及缩略图内存键使用文件版本，旧服务按大小区分', async (t) => {
+  let version;
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true, json: async () => ({ dirs: ['root'], files: [[0, 'a.png', 123, 42, 0]], versions: [version] }),
+  }));
+  version = 'aaa';
+  const [a] = (await api.images('root')).images;
+  version = 'bbb';
+  const [b] = (await api.images('root')).images;
+  for (const url of [thumbUrl, previewUrl, rawUrl]) {
+    assert.notEqual(url(a, 160, {}), url(b, 160, {}));
+    assert.notEqual(url({ ...a, v: undefined }, 160, {}), url({ ...a, v: undefined, s: 43 }, 160, {}));
+  }
 });

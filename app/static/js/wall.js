@@ -11,7 +11,7 @@
 
 import { getLayout, buildModel } from './layout/index.js';
 import { clamp } from './util.js';
-import { thumbUrl } from './api.js';
+import { thumbUrl, imageVersion } from './api.js';
 
 export const ZMIN = 0.12;
 // 缩到这个比例以下就不逐个建块了：一屏几千块会卡死，改成画一张色块缩略图
@@ -29,7 +29,7 @@ const ZOOM_SMOOTH_MS = 70;  // 平滑缩放的追随时间常数
 /** 已解码缩略图的 LRU。key = 图片路径 + 尺寸 + 规格。 */
 class ImgCache {
   constructor(max) { this.max = max; this.map = new Map(); }
-  key(im, px, opt) { return im.p + '|' + im.t + '|' + px + '|' + opt.q + opt.fmt; }
+  key(im, px, opt) { return im.p + '|' + imageVersion(im) + '|' + px + '|' + opt.q + opt.fmt; }
   /**
    * 取这张图已解码的一档：优先 ≤ want 里最大的；没有就取 > want 里最小的
    * （缩小后显示比需要更清晰的图完全没问题，总比黑一下再重新下载强）。

@@ -91,6 +91,87 @@ class ServerTest(unittest.TestCase):
         code, _h, _ = self.get("/static/style.css", {"If-None-Match": h["ETag"]})
         self.assertEqual(code, 304)
 
+    def test_failed_scan_preserves_last_complete_listing(self):
+        from unittest.mock import patch
+        from app import server
+        lib = server.Library()
+        folder = os.path.join(self.tmp, "scan-test")
+        os.makedirs(os.path.join(folder, "sub"))
+        for name in ("a.jpg", "sub/b.jpg"):
+            with open(os.path.join(folder, name), "wb") as out:
+                out.write(b"test")
+        scan = os.scandir
+        def flaky(path):
+            if path.endswith("sub"):
+                raise OSError("I/O error")
+            return scan(path)
+        with patch.object(server, "resolve", return_value=folder):
+            original = lib.get("root")
+            with patch.object(os, "scandir", flaky):
+                fallback = lib.get("root", force=True)
+                self.assertEqual(len(fallback.entries), 2)
+                self.assertEqual(fallback.ts, original.ts)
+                self.assertTrue(json.loads(fallback.body)["stale"])
+                self.assertEqual(lib.health()["failedScans"], 1)
+                with self.assertRaises(server.ScanError):
+                    server.Library().get("cold")
+            self.assertFalse(json.loads(lib.get("root", force=True).body).get("stale"))
+            self.assertEqual(lib.health()["failedScans"], 0)
+
+    def test_unreadable_without_snapshot_is_not_empty_success(self):
+        self.images("图片")
+        for flag in ("", "refresh=1&"):
+            code, _, _ = self.get("/api/images?" + flag + "path=" + quote("图片/不存在的目录"))
+            self.assertEqual(code, 503)
+        self.assertGreater(self.js("/api/health")["scan"]["failedScans"], 0)
+
+    def test_background_failure_and_recovery(self):
+        from unittest.mock import patch
+        from app import server
+        lib = server.Library()
+        with patch.object(server, "resolve", return_value="mock"), \
+             patch.object(server, "_walk", return_value=[("root", "photo.jpg", 1, 2, "version")]) as walk:
+            old = lib.get("root")
+            walk.side_effect = OSError("I/O error")
+            with patch.object(server, "SCAN_TTL", -1):
+                self.assertIs(lib.get("root"), old)
+            with lib.lock:
+                pending = lib.inflight.get("root")
+            if pending:
+                self.assertTrue(pending.wait(3))
+            self.assertTrue(lib.get("root").stale)
+            self.assertEqual(lib.get("root").entries, old.entries)
+            walk.side_effect = None
+            walk.return_value = []
+            self.assertEqual(lib.get("root", force=True).entries, [])
+            self.assertEqual(lib.health()["failedScans"], 0)
+
+    def test_same_second_replacement(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory(dir=os.path.join(self.data, "素材")) as folder:
+            rel = "素材/" + os.path.basename(folder)
+            listing = "/api/images?refresh=1&path=" + quote(rel)
+            path = os.path.join(folder, "same.bmp")
+            url = "/api/img?p=" + quote(rel + "/same.bmp")
+            def replace(color, offset):
+                Image.new("RGB", (64, 64), color).save(path)
+                ts = 1750000000000000000 + offset
+                os.utime(path, ns=(ts, ts))
+                return self.js(listing)
+            first = replace("red", 100000000)
+            thumb = self.get(url + "&s=160")
+            raw = self.get(url + "&w=0")
+            second = replace("blue", 200000000)
+            self.assertEqual(first["files"][0][2:4], second["files"][0][2:4])
+            self.assertNotEqual(first["versions"], second["versions"])
+            for old, suffix in [(thumb, "&s=160"), (raw, "&w=0")]:
+                status, h, body = self.get(url + suffix, {"If-None-Match": old[1]["ETag"]})
+                self.assertEqual(status, 200)
+                self.assertNotEqual(h["ETag"], old[1]["ETag"])
+                self.assertNotEqual(body, old[2])
+            os.remove(path)
+            self.assertEqual(self.js(listing)["count"], 0)
+
     def test_scan_recursive_and_skips(self):
         paths, d = self.images("图片")
         self.assertEqual(d["count"], len(paths) + 1)  # +1 是坏图

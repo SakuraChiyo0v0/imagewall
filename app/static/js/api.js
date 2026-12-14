@@ -37,22 +37,24 @@ export const api = {
     for (let i = 0; i < d.files.length; i++) {
       const [di, n, t, s, a] = d.files[i];
       const dir = dirs[di];
-      images[i] = { p: dir ? dir + '/' + n : n, n, d: dir, t, s, a: a || 0, i };
+      images[i] = { p: dir ? dir + '/' + n : n, n, d: dir, t, s, v: d.versions?.[i], a: a || 0, i };
     }
-    return { path: d.path, images, missing: (d.dims && d.dims.missing) || 0 };
+    return { path: d.path, images, stale: !!d.stale, missing: (d.dims && d.dims.missing) || 0 };
   },
 };
 
+export const imageVersion = (im) => im.v || [im.t, im.s].join("-");
+
 /** 拼贴格用的缩略图（短边 s）。 */
 export function thumbUrl(im, s, opt) {
-  return `api/img?p=${encodeURIComponent(im.p)}&s=${s}&q=${opt.q}&f=${opt.fmt}&v=${im.t}`;
+  return `api/img?p=${encodeURIComponent(im.p)}&s=${s}&q=${opt.q}&f=${opt.fmt}&v=${imageVersion(im)}`;
 }
 
 /** 大图预览（长边 w）。 */
 export function previewUrl(im, w, opt) {
-  return `api/img?p=${encodeURIComponent(im.p)}&w=${w}&q=${opt.q}&f=${opt.fmt}&v=${im.t}`;
+  return `api/img?p=${encodeURIComponent(im.p)}&w=${w}&q=${opt.q}&f=${opt.fmt}&v=${imageVersion(im)}`;
 }
 
 export function rawUrl(im) {
-  return `api/img?p=${encodeURIComponent(im.p)}&w=0&v=${im.t}`;
+  return `api/img?p=${encodeURIComponent(im.p)}&w=0&v=${imageVersion(im)}`;
 }

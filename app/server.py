@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from PIL import Image, ImageOps, features
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -135,10 +135,6 @@ class Dims:
         self.event = threading.Event()
         self.dirty = 0
 
-    @staticmethod
-    def key(rel: str, mtime: int, size: int) -> str:
-        return hashlib.sha1(f"{rel}|{mtime}|{size}".encode()).hexdigest()[:16]
-
     def load(self) -> None:
         # 从旧位置（缓存目录）搬过来：只在新位置还没有时搬，搬完旧的留着不动
         old = os.path.join(CACHE_DIR, "dims.json")
@@ -164,9 +160,9 @@ class Dims:
             self.dirty = 0
         _atomic_write(self.path, body)
 
-    def aspect(self, rel: str, mtime: int, size: int) -> int:
+    def aspect(self, key: str) -> int:
         """宽高比 ×100 取整（清单里少几个字节）；不知道就是 0。"""
-        v = self.map.get(self.key(rel, mtime, size))
+        v = self.map.get(key)
         if not v or not v[1]:
             return 0
         return max(1, round(v[0] * 100 / v[1]))
@@ -179,9 +175,8 @@ class Dims:
         """
         todo = []
         with self.lock:
-            for d, n, t, s in entries:
+            for d, n, _t, _s, k in entries:
                 rel = d + "/" + n
-                k = self.key(rel, t, s)
                 if k not in self.map and k not in self.queued:
                     self.queued.add(k)
                     todo.append((k, rel))
@@ -239,34 +234,36 @@ DIMS = Dims()
 
 
 class Listing:
-    """一次扫描的结果。entries 按 mtime 倒序：(目录相对路径, 文件名, mtime, 字节数)。
+    """一次扫描的结果。entries 按 mtime 倒序：(目录相对路径, 文件名, mtime, 字节数, 文件版本)。
 
     JSON 在构建时编码一次、gzip 一次，之后每个请求直接发字节，不再重复 dumps。
     尺寸后台补到一定量后（DIMS.version 变了）只重新编码，不重扫目录。
     """
 
-    __slots__ = ("rel", "entries", "ts", "body", "gz", "etag", "_dir_counts", "dv", "missing", "_head",
-)
+    __slots__ = ("rel", "entries", "ts", "body", "gz", "etag", "_dir_counts", "dv", "missing", "_head", "stale")
 
-    def __init__(self, rel: str, entries: list, ts: float):
+    def __init__(self, rel: str, entries: list, ts: float, stale: bool = False):
+        self.stale = stale
         self.rel = rel
         self.entries = entries
         self.ts = ts
         self.dv = DIMS.version
-        dirs, idx, files = [], {}, []
+        dirs, idx, files, versions = [], {}, [], []
         missing = 0
-        for d, n, t, s in entries:
+        for d, n, t, s, version in entries:
             i = idx.get(d)
             if i is None:
                 i = idx[d] = len(dirs)
                 dirs.append(d)
-            a = DIMS.aspect(d + "/" + n, t, s)
-            if not a and DIMS.key(d + "/" + n, t, s) not in DIMS.map:
+            versions.append(version)
+            a = DIMS.aspect(version)
+            if not a and version not in DIMS.map:
                 missing += 1
             files.append([i, n, t, s, a])
         self.missing = missing
         self.body = json.dumps(
-            {"path": rel, "count": len(files), "dims": {"missing": missing}, "dirs": dirs, "files": files},
+            {"path": rel, "count": len(files), "dims": {"missing": missing}, "dirs": dirs, "files": files,
+             "versions": versions, "stale": stale, "lastSuccess": ts if stale else None},
             ensure_ascii=False, separators=(",", ":"),
         ).encode()
         self.gz = gzip.compress(self.body, 6)
@@ -279,14 +276,14 @@ class Listing:
     def head(self):
         """前 HEAD_N 张的小清单（外网先拿它铺首屏，完整清单随后到）。"""
         if self._head is None:
-            self._head = Listing(self.rel, self.entries[: self.HEAD_N], self.ts)
+            self._head = Listing(self.rel, self.entries[: self.HEAD_N], self.ts, self.stale)
             self._head._head = self._head
         return self._head
 
     def dir_counts(self) -> dict:
         if self._dir_counts is None:
             c: dict = {}
-            for d, _n, _t, _s in self.entries:
+            for d, *_ in self.entries:
                 c[d] = c.get(d, 0) + 1
             self._dir_counts = c
         return self._dir_counts
@@ -296,29 +293,32 @@ class Listing:
         return sum(n for d, n in self.dir_counts().items() if d == rel or d.startswith(pre))
 
 
+def file_version(rel: str, st: os.stat_result) -> str:
+    # 字符串传给浏览器，避免 JS 数字丢失纳秒精度。ctime 也能区分 Linux 上保留 mtime 的替换。
+    meta = f"{rel}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_size}"
+    return hashlib.sha1(meta.encode()).hexdigest()[:20]
+
+
+class ScanError(Exception):
+    """本次目录清单不完整，不能发布。"""
+
+
 def _walk(full: str, rel: str) -> list:
     out = []
     stack = [(full, rel)]
     while stack:
         d, drel = stack.pop()
-        try:
-            it = os.scandir(d)
-        except OSError:
-            continue
-        with it:
+        with os.scandir(d) as it:
             for e in it:
                 name = e.name
-                try:
-                    if e.is_dir(follow_symlinks=False):
-                        if not name.startswith(".") and name not in SKIP_DIRS:
-                            stack.append((e.path, drel + "/" + name))
-                        continue
-                    if os.path.splitext(name)[1].lower() not in IMG_EXT or not e.is_file():
-                        continue
-                    st = e.stat()
-                except OSError:
+                if e.is_dir(follow_symlinks=False):
+                    if not name.startswith(".") and name not in SKIP_DIRS:
+                        stack.append((e.path, drel + "/" + name))
                     continue
-                out.append((drel, name, int(st.st_mtime), st.st_size))
+                if os.path.splitext(name)[1].lower() not in IMG_EXT or not e.is_file():
+                    continue
+                st = e.stat()
+                out.append((drel, name, int(st.st_mtime), st.st_size, file_version(drel + "/" + name, st)))
     # 同 mtime 时按路径排，保证每次扫描顺序一致 → 前端哈希选图稳定
     out.sort(key=lambda x: (-x[2], x[0], x[1]))
     return out
@@ -333,7 +333,12 @@ class Library:
         self.lock = threading.Lock()
         self.cache: dict[str, Listing] = {}
         self.inflight: dict[str, threading.Event] = {}
-        self.refreshing: set = set()
+        self.failures: dict[str, float] = {}
+        self.last_success = None
+
+    def health(self):
+        with self.lock:
+            return {"failedScans": len(self.failures), "lastSuccess": self.last_success}
 
     def _store(self, lst: Listing) -> None:
         self.cache.pop(lst.rel, None)
@@ -363,21 +368,23 @@ class Library:
             if not force:
                 hit = self.cache.get(rel)
                 if hit:
-                    if now - hit.ts > SCAN_TTL:
+                    if now - max(hit.ts, self.failures.get(rel, 0)) > SCAN_TTL:
                         self._refresh_async(rel)
                     elif hit.missing and hit.dv != DIMS.version:
                         # 后台补了一批尺寸：只重新编码，不重扫目录
-                        hit = Listing(rel, hit.entries, hit.ts)
+                        hit = Listing(rel, hit.entries, hit.ts, hit.stale)
                         self._store(hit)
                     return hit
                 anc = self._covering(rel)
-                if anc and now - anc.ts <= SCAN_TTL:
+                if anc and not anc.stale and rel not in self.failures and now - anc.ts <= SCAN_TTL:
                     pre = rel + "/"
                     sub = [e for e in anc.entries if e[0] == rel or e[0].startswith(pre)]
-                    lst = Listing(rel, sub, anc.ts)
-                    self._store(lst)
-                    DIMS.want(sub)
-                    return lst
+                    # 父清单只有图片，不能证明没有图片记录的子目录存在或可读。
+                    if sub:
+                        lst = Listing(rel, sub, anc.ts)
+                        self._store(lst)
+                        DIMS.want(sub)
+                        return lst
             ev = self.inflight.get(rel)
             if ev is None:
                 ev = self.inflight[rel] = threading.Event()
@@ -393,32 +400,52 @@ class Library:
         with self.lock:
             hit = self.cache.get(rel)
         if hit is None:
-            raise RuntimeError("scan failed")
+            raise ScanError()
         return hit
 
     def _build(self, rel: str) -> Listing:
         full = resolve(rel)
-        entries = _walk(full, rel) if os.path.isdir(full) else []
+        try:
+            entries = _walk(full, rel)
+        except OSError as exc:
+            with self.lock:
+                self.failures[rel] = time.time()
+                if len(self.failures) > self.MAX_LISTINGS:
+                    self.failures.pop(next(iter(self.failures)))
+                hit = self._covering(rel)
+                if hit is None:
+                    raise ScanError() from exc
+                # 只从完整快照中取旧数据。不要把失败时间写成上次成功扫描时间。
+                previous = hit.entries if hit.rel == rel else [
+                    e for e in hit.entries if e[0] == rel or e[0].startswith(rel + "/")]
+                if hit.rel != rel and not previous:
+                    raise ScanError() from exc
+                lst = Listing(rel, previous, hit.ts, stale=True)
+                self._store(lst)
+                return lst
         lst = Listing(rel, entries, time.time())
         with self.lock:
+            self.failures.pop(rel, None)
+            self.last_success = lst.ts
             self._store(lst)
         # 总是排一次：队列会去重，缺颜色的老数据靠这次补上
         DIMS.want(entries)
         return lst
 
     def _refresh_async(self, rel: str) -> None:
-        if rel in self.refreshing:
+        if rel in self.inflight:
             return
-        self.refreshing.add(rel)
+        ev = self.inflight[rel] = threading.Event()
 
         def job():
             try:
                 self._build(rel)
-            except Exception:  # noqa: BLE001
+            except ScanError:
                 pass
             finally:
                 with self.lock:
-                    self.refreshing.discard(rel)
+                    self.inflight.pop(rel, None)
+                ev.set()
 
         threading.Thread(target=job, daemon=True).start()
 
@@ -435,13 +462,10 @@ def subdirs(rel: str) -> dict:
             for e in it:
                 if e.name.startswith(".") or e.name in SKIP_DIRS:
                     continue
-                try:
-                    if e.is_dir():
-                        names.append(e.name)
-                except OSError:
-                    pass
-    except OSError:
-        pass
+                if e.is_dir():
+                    names.append(e.name)
+    except OSError as exc:
+        raise ScanError() from exc
     names.sort(key=natural_key)
     cover = LIB.peek(rel)
     dirs = []
@@ -478,7 +502,7 @@ class Spec:
 
 def cache_file(rel: str, st: os.stat_result, spec: Spec) -> str:
     key = hashlib.sha1(
-        f"{rel}|{int(st.st_mtime)}|{st.st_size}|{spec.mode}{spec.px}|{spec.q}|{spec.fmt}".encode()
+        f"{file_version(rel, st)}|{spec.mode}{spec.px}|{spec.q}|{spec.fmt}".encode()
     ).hexdigest()
     return os.path.join(CACHE_DIR, key[:2], key[2:] + "." + spec.ext)
 
@@ -647,7 +671,7 @@ def _warm_job(lst: Listing, specs: list) -> None:
     def one(entry):
         if WARM["cancel"]:
             return
-        d, n, _t, _s = entry
+        d, n, *_ = entry
         rel = d + "/" + n
         try:
             fp = resolve(rel)
@@ -890,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_static(full)
 
             if path == "/api/health":
-                return self.send_json({"ok": True, "version": VERSION, "dimsPending": DIMS.pending()})
+                return self.send_json({"ok": True, "version": VERSION, "dimsPending": DIMS.pending(), "scan": LIB.health()})
 
             if path == "/api/roots":
                 return self.send_json({
@@ -932,6 +956,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(JANITOR.get())
 
             return self.send_json({"error": "not found"}, 404)
+        except ScanError:
+            return self.send_json({"error": "目录读取失败，暂时无法获取完整清单"}, 503)
         except PermissionError:
             return self.send_json({"error": "path not allowed"}, 403)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -958,7 +984,7 @@ class Handler(BaseHTTPRequestHandler):
             name = os.path.basename(fp)
             return self.send_path(
                 fp, RAW_TYPES.get(ext, "application/octet-stream"), "public, max-age=86400",
-                f'"R{int(st.st_mtime)}-{st.st_size}"',
+                f'"R{file_version(rel, st)}"',
                 {"Content-Disposition": "inline; filename*=UTF-8''" + quote(name)},
             )
         out = cache_file(rel, st, spec)

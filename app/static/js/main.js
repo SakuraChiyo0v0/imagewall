@@ -150,6 +150,7 @@ async function loadFolder(path, { refresh = false, keepView = false } = {}) {
   clearTimeout(loaderT);
   $('loader').hidden = true;
 
+  if (data.stale) toast('目录读取失败，正在显示上次成功扫描的图片', 5000);
   state.images = data.images;
   $('countText').textContent = fmtCount(state.images.length) + ' 张';
   $('empty').hidden = state.images.length > 0;
@@ -171,6 +172,7 @@ async function loadFolder(path, { refresh = false, keepView = false } = {}) {
   if (partial) {
     full.then(({ d }) => {
       if (token !== state.loadToken) return;
+      if (d.stale && !data.stale) toast('目录读取失败，正在显示上次成功扫描的图片', 5000);
       state.images = d.images;
       $('countText').textContent = fmtCount(d.images.length) + ' 张';
       wall.extendImages(d.images);
